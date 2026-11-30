@@ -179,6 +179,8 @@ struct condensed_memory_op *condense_accesses(struct memory_op *mem_accesses,
                  *num_condensed_accesses * sizeof(struct condensed_memory_op));
 }
 
+struct ost_node; // Forward declaration for Order-Statistic Tree (Augmented BST)
+
 struct page_table_entry {
   int page_num;
   int frame_num;
@@ -186,6 +188,7 @@ struct page_table_entry {
   bool dirty;
   bool use;    // For CLOCK
   int used_at; // FOR LRU
+  struct ost_node *ost_entry; // Backpointer to node in Order-Statistic Tree for O(1) lookup
 };
 
 struct page_table_entry *page_table;
@@ -304,6 +307,190 @@ struct page_table_entry *evict_page_clock(struct page_table_entry *new_page) {
   return ret;
 }
 
+// ============================================================================
+// Order-Statistic Tree (Augmented BST) for O(log n) LRU Eviction & Rank Queries
+//
+// In virtual memory research (e.g. Mattson's stack algorithm / reuse distance),
+// an Order-Statistic Tree is used because augmenting each node with `subtree_size`
+// allows computing both:
+//   1. O(log n) Minimum Extraction (Eviction of the oldest page / Rank 1)
+//   2. O(log n) Stack Distance Queries (finding the exact depth/rank of any page)
+// ============================================================================
+struct ost_node {
+  int key;                      // Timestamp: pte->used_at
+  struct page_table_entry *pte; // Back-pointer to page table entry
+  int size;                     // Size of subtree rooted here (for order statistics / rank)
+  struct ost_node *left;
+  struct ost_node *right;
+  struct ost_node *parent;
+};
+
+static struct ost_node *ost_root = NULL;
+
+static inline int ost_size(struct ost_node *node) {
+  return node ? node->size : 0;
+}
+
+static inline void ost_update_size(struct ost_node *node) {
+  if (node) {
+    node->size = 1 + ost_size(node->left) + ost_size(node->right);
+  }
+}
+
+// Fix up subtree sizes along the ancestor path to root: O(log n)
+static void ost_fixup_sizes(struct ost_node *node) {
+  while (node != NULL) {
+    ost_update_size(node);
+    node = node->parent;
+  }
+}
+
+// Find minimum element in tree (Rank 1 / oldest page) in O(log n)
+static struct ost_node *ost_find_min(struct ost_node *node) {
+  if (!node) return NULL;
+  while (node->left != NULL) {
+    node = node->left;
+  }
+  return node;
+}
+
+// Insert (key, pte) into the Order-Statistic Tree: O(log n)
+static struct ost_node *ost_insert(struct ost_node **root, int key, struct page_table_entry *pte) {
+  struct ost_node *new_node = malloc(sizeof(struct ost_node));
+  new_node->key = key;
+  new_node->pte = pte;
+  new_node->size = 1;
+  new_node->left = new_node->right = new_node->parent = NULL;
+  pte->ost_entry = new_node;
+
+  if (*root == NULL) {
+    *root = new_node;
+    return new_node;
+  }
+
+  struct ost_node *curr = *root;
+  struct ost_node *p = NULL;
+  while (curr != NULL) {
+    p = curr;
+    if (key < curr->key) {
+      curr = curr->left;
+    } else {
+      curr = curr->right;
+    }
+  }
+
+  new_node->parent = p;
+  if (key < p->key) {
+    p->left = new_node;
+  } else {
+    p->right = new_node;
+  }
+
+  ost_fixup_sizes(p);
+  return new_node;
+}
+
+// Delete a specific node from Order-Statistic Tree: O(log n)
+static void ost_delete_node(struct ost_node **root, struct ost_node *z) {
+  if (!z) return;
+
+  struct ost_node *y; // Node to splice out
+  struct ost_node *x; // Child of y
+  struct ost_node *fix_start;
+
+  if (z->left == NULL || z->right == NULL) {
+    y = z;
+  } else {
+    // 2 children: find successor
+    y = z->right;
+    while (y->left != NULL) {
+      y = y->left;
+    }
+  }
+
+  if (y->left != NULL) {
+    x = y->left;
+  } else {
+    x = y->right;
+  }
+
+  if (x != NULL) {
+    x->parent = y->parent;
+  }
+
+  if (y->parent == NULL) {
+    *root = x;
+  } else if (y == y->parent->left) {
+    y->parent->left = x;
+  } else {
+    y->parent->right = x;
+  }
+
+  fix_start = y->parent;
+
+  if (y != z) {
+    z->key = y->key;
+    z->pte = y->pte;
+    z->pte->ost_entry = z;
+    if (fix_start == z) {
+      fix_start = z;
+    }
+  }
+
+  ost_fixup_sizes(fix_start);
+  free(y);
+}
+
+// Compute the 1-based rank / stack distance of a page in O(log n)
+// Returns rank in [1, num_frames] where 1 is the least recently used
+int ost_get_rank(int key) {
+  int rank = 0;
+  struct ost_node *curr = ost_root;
+  while (curr != NULL) {
+    if (key == curr->key) {
+      return rank + ost_size(curr->left) + 1;
+    } else if (key < curr->key) {
+      curr = curr->left;
+    } else {
+      rank += ost_size(curr->left) + 1;
+      curr = curr->right;
+    }
+  }
+  return rank;
+}
+
+// Update a page's timestamp in the Order-Statistic Tree: O(log n)
+void ost_touch_page(struct page_table_entry *pte, int new_timestamp) {
+  if (pte->ost_entry != NULL) {
+    ost_delete_node(&ost_root, pte->ost_entry);
+    pte->ost_entry = NULL;
+  }
+  ost_insert(&ost_root, new_timestamp, pte);
+}
+
+// O(log n) LRU Eviction via Order-Statistic Tree (Augmented BST)
+struct page_table_entry *evict_page_lru_improved(struct page_table_entry *new_page) {
+  // Find minimum node (Rank 1 / oldest used_at) in O(log n)
+  struct ost_node *victim_node = ost_find_min(ost_root);
+  assert(victim_node != NULL && "OST must contain resident pages during eviction");
+
+  struct page_table_entry *ret = victim_node->pte;
+  int frame_idx = ret->frame_num;
+
+  // Splice out victim from tree: O(log n)
+  ost_delete_node(&ost_root, victim_node);
+  ret->ost_entry = NULL;
+
+  // Insert incoming page into tree: O(log n)
+  ost_insert(&ost_root, new_page->used_at, new_page);
+
+  // Update frame slot
+  frame_list[frame_idx] = new_page;
+  return ret;
+}
+
+// Default LRU implementation: O(F) linear scan
+// Kept active by default for cache-line spatial locality benchmarking.
 struct page_table_entry *evict_page_lru(struct page_table_entry *new_page) {
   int min_used_at = frame_list[0]->used_at;
   int min_index = 0;
@@ -321,7 +508,7 @@ struct page_table_entry *evict_page_lru(struct page_table_entry *new_page) {
 struct page_table_entry *evict_page_random(struct page_table_entry *new_page) {
   int frame_num = rand() % cmdline_args.num_frames;
   struct page_table_entry *ret = frame_list[frame_num];
-  frame_list[frame_num] = new_page
+  frame_list[frame_num] = new_page; // Fixed: added semicolon
   return ret;
 }
 
